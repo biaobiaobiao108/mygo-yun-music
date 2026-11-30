@@ -7,6 +7,7 @@
 const SEARCH_PAGE = 30;
 const LIST_PAGE = 100;
 const PLAYLIST_CAP = 500;
+const PLAYLIST_META_CAP = 500;
 const META_CAP = 1000;
 const LIST_TTL = 15_000;
 const LIBRARY_TTL = 60_000;
@@ -45,6 +46,7 @@ let boardsCache = { source: "", at: 0, data: null, pending: null };
 let discoverCache = { source: "", at: 0, data: null, pending: null };
 let playbackSettingsCache = { at: 0, data: null, pending: null };
 let playbackCache = new Map();
+let playlistMeta = new Map();
 let songUrlCache = new Map();
 let queuedCache = new Set();
 let playerLoginPending = null;
@@ -123,6 +125,7 @@ function clearCaches() {
   discoverCache = { source: "", at: 0, data: null, pending: null };
   playbackSettingsCache = { at: 0, data: null, pending: null };
   playbackCache.clear();
+  playlistMeta.clear();
   songUrlCache.clear();
   queuedCache.clear();
 }
@@ -336,6 +339,24 @@ function rememberSongs(list) {
 function lookupSong(id) {
   const song = songs()[id];
   return song && typeof song === "object" ? song : null;
+}
+
+function rememberPlaylists(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  for (const playlist of list) {
+    const parsed = parseEntityId(playlist?.id, "p");
+    if (!parsed || !parsed.raw) continue;
+    const key = `${parsed.source}:${parsed.raw}`;
+    playlistMeta.delete(key);
+    playlistMeta.set(key, playlist);
+  }
+  while (playlistMeta.size > PLAYLIST_META_CAP) {
+    playlistMeta.delete(playlistMeta.keys().next().value);
+  }
+}
+
+function lookupPlaylist(source, raw) {
+  return playlistMeta.get(`${source}:${raw}`) || null;
 }
 
 function songForList(song) {
@@ -987,6 +1008,7 @@ async function discoverFor(source) {
     (data) => {
       const list = Array.isArray(data?.list) ? data.list : [];
       const mapped = list.map((item) => toPlaylist(item, source));
+      rememberPlaylists(mapped);
       if (discoverCache === next) {
         next.data = mapped;
         next.at = Date.now();
@@ -1207,18 +1229,48 @@ async function onlinePlaylist(source, raw) {
   let all = [];
   let total = 0;
   let info = {};
+  let complete = true;
   for (let page = 1; page <= 5; page += 1) {
-    const data = await api("/api/music/songList/detail", {
-      query: { source, id: raw, page, limit: LIST_PAGE },
-    });
+    let data;
+    try {
+      data = await api("/api/music/songList/detail", {
+        query: { source, id: raw, page, limit: LIST_PAGE },
+      });
+    } catch (error) {
+      if (error?.code === "signIn" || error?.code === "setup") throw error;
+      if (page > 1) {
+        complete = false;
+        break;
+      }
+      const cached = lookupPlaylist(source, raw);
+      const message = tr("Playlist details are temporarily unavailable.");
+      console.warn("YunLu Music: couldn't load playlist details:", error?.message || error);
+      return {
+        info: cached
+          ? {
+              name: cached.name,
+              img: cached.imageUrl,
+              desc: [cached.description, message].filter(Boolean).join("\n"),
+              author: cached.owner,
+            }
+          : { desc: message },
+        songs: [],
+        total: cached?.trackCount || 0,
+        complete: false,
+      };
+    }
     const list = Array.isArray(data?.list) ? data.list : [];
     all = all.concat(list);
     total = Number(data?.total) || all.length;
     if (data?.info && typeof data.info === "object") info = data.info;
     if (list.length < LIST_PAGE || all.length >= total || all.length >= PLAYLIST_CAP) break;
   }
+  if (!complete) {
+    const message = tr("Playlist details are temporarily unavailable.");
+    info = { ...info, desc: [info.desc, message].filter(Boolean).join("\n") };
+  }
   rememberSongs(all);
-  return { info, songs: all.slice(0, PLAYLIST_CAP), total };
+  return { info, songs: all.slice(0, PLAYLIST_CAP), total, complete };
 }
 
 async function boardDetail(source, raw) {
@@ -1369,13 +1421,15 @@ export async function search({ query, kind, offset }) {
     const items = Array.isArray(data?.list) ? data.list : [];
     const total = Number(data?.total) || 0;
     const saved = await savedPlaylistKeys();
+    const playlists = items.map((item) => {
+      const playlist = toPlaylist(item, source);
+      const parsed = parseEntityId(playlist.id, "p");
+      playlist.saved = Boolean(parsed && saved.has(`${parsed.source}:${parsed.raw}`));
+      return playlist;
+    });
+    rememberPlaylists(playlists);
     return {
-      playlists: items.map((item) => {
-        const playlist = toPlaylist(item, source);
-        const parsed = parseEntityId(playlist.id, "p");
-        playlist.saved = Boolean(parsed && saved.has(`${parsed.source}:${parsed.raw}`));
-        return playlist;
-      }),
+      playlists,
       more: total ? start + items.length < total : items.length >= SEARCH_PAGE,
     };
   }
@@ -1516,6 +1570,7 @@ export async function playlist({ id }) {
       trackCount: detail.total || detail.songs.length,
       saved: await isSavedPlaylist(online.source, online.raw),
       tracks: detail.songs.map(toTrack),
+      complete: detail.complete !== false,
     };
   }
   const board = parseEntityId(text, "b");
@@ -1674,6 +1729,7 @@ export async function savePlaylist({ id, on }) {
     return;
   }
   const page = await playlist({ id: text });
+  if (page.complete === false) throw fail("unavailable", tr("Playlist details are temporarily unavailable."));
   const songs = page.tracks
     .map((track) => lookupSong(track.id))
     .filter(Boolean)

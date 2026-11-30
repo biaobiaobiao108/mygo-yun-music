@@ -93,8 +93,12 @@ if (track.artists && track.artists[0]) {
 
 if (playlists.playlists[0]) {
   const page = await plugin.playlist({ id: playlists.playlists[0].id });
-  check(page.tracks.length > 0, "playlist page returned no tracks");
-  log("playlist", page.name, page.tracks.length);
+  check(page.name, "playlist page returned no name");
+  if (page.complete === false) log("playlist degraded", page.name, page.tracks.length);
+  else {
+    check(page.tracks.length > 0, "playlist page returned no tracks");
+    log("playlist", page.name, page.tracks.length);
+  }
 }
 
 const comments = await plugin.comments({ trackId: track.id, offset: 0 });

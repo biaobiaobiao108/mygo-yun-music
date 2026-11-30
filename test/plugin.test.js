@@ -606,11 +606,11 @@ describe("authentication", () => {
     let removeBody = null;
     route("POST", "/api/music/user/list/add", (_parsed, init) => {
       addBody = JSON.parse(init.body);
-      return plain("添加成功");
+      return response({ success: true });
     });
     route("POST", "/api/music/user/list/remove", (_parsed, init) => {
       removeBody = JSON.parse(init.body);
-      return plain("删除成功");
+      return response({ success: true });
     });
 
     const lists = await plugin.playlists();
@@ -636,9 +636,60 @@ describe("authentication", () => {
     expect(removeBody.listId).toBe("love");
     expect(removeBody.songIds).toEqual(["186016"]);
   });
+
+  test("favorite writes accept legacy text responses", async () => {
+    globalThis.host = makeHost({
+      server: "http://music.local:9527",
+      source: "wy",
+      username: "tester",
+      password: "secret",
+    });
+    await plugin.setSetting({ key: "server" });
+    accountRoutes({
+      defaultList: [],
+      loveList: [loveSong],
+      userList: [],
+    });
+    const otherSong = { ...song, id: 1000, songmid: 1000, name: "旧服务端" };
+    route("GET", "/api/music/search", () => response([otherSong]));
+    route("POST", "/api/music/user/list/add", () => plain("添加成功"));
+    route("POST", "/api/music/user/list/remove", () => plain("删除成功"));
+
+    await plugin.search({ query: "旧服务端", kind: "tracks", offset: 0 });
+    await plugin.like({ id: "t:wy:1000", on: true });
+    await plugin.like({ id: "t:wy:186016", on: false });
+    expect(calls.filter((call) => call.path === "/api/music/user/list/add")).toHaveLength(1);
+    expect(calls.filter((call) => call.path === "/api/music/user/list/remove")).toHaveLength(1);
+  });
 });
 
 describe("pages and writes", () => {
+  test("online playlist falls back to search metadata when details fail", async () => {
+    configOff();
+    route("GET", "/api/music/songList/search", () =>
+      response({
+        list: [{ id: 123, name: "测试歌单", img: "/cover.jpg", creator: "某人", trackCount: 5 }],
+        total: 1,
+      }),
+    );
+    route("GET", "/api/music/songList/detail", () => response({ message: "获取歌单详情失败" }, 500));
+
+    const found = await plugin.search({ query: "测试", kind: "playlists", offset: 0 });
+    expect(found.playlists[0].id).toBe("p:wy:123");
+    const page = await plugin.playlist({ id: found.playlists[0].id });
+    expect(page.name).toBe("测试歌单");
+    expect(page.imageUrl).toBe("http://music.local:9527/cover.jpg");
+    expect(page.owner).toBe("某人");
+    expect(page.trackCount).toBe(5);
+    expect(page.tracks).toEqual([]);
+    expect(page.complete).toBe(false);
+    expect(page.description).toContain("temporarily unavailable");
+
+    const unknown = await plugin.playlist({ id: "p:wy:999" });
+    expect(unknown.name).toBe("Playlist");
+    expect(unknown.tracks).toEqual([]);
+  });
+
   test("home has charts and discover", async () => {
     configOff();
     route("GET", "/api/music/leaderboard/boards", () =>
@@ -1091,6 +1142,10 @@ describe("server address", () => {
           })
         : response({ message: "failed" }, 500),
     );
+    const page = await plugin.playlist({ id: "p:wy:123" });
+    expect(page.tracks).toHaveLength(100);
+    expect(page.complete).toBe(false);
+    expect(page.description).toContain("temporarily unavailable");
     await expect(plugin.savePlaylist({ id: "p:wy:123", on: true })).rejects.toThrow();
     expect(calls.some((call) => call.path === "/api/user/playlists")).toBe(false);
   });

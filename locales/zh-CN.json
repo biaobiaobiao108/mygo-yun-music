@@ -49,5 +49,6 @@
   "No matching album found.": "没有找到匹配的专辑。",
   "No matching artist found.": "没有找到匹配的艺人。",
   "No matching playlist found.": "没有找到匹配的歌单。",
+  "Playlist details are temporarily unavailable.": "在线歌单详情暂时无法加载。",
   "The server returned an empty response.": "服务器返回了空响应。"
 }
