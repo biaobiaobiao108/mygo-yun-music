@@ -1003,6 +1003,7 @@ describe("pages and writes", () => {
     configOff();
     route("GET", "/api/music/search", () => response([song]));
     await plugin.search({ query: "x", kind: "tracks", offset: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 1100));
     expect(globalThis.host.__data.songs).toBeDefined();
     await plugin.setSetting({ key: "server" });
     expect(globalThis.host.__data.songs).toBeUndefined();
@@ -1181,5 +1182,251 @@ describe("server address", () => {
     }
     expect(error?.code).toBe("setup");
     expect(calls.length).toBe(0);
+  });
+});
+
+describe("formats, dates and paging", () => {
+  test("stream accepts m4a without degrading", async () => {
+    configOff();
+    let requests = 0;
+    route("POST", "/api/music/url", () => {
+      requests += 1;
+      return response({ url: "https://cdn.example.com/a.m4a", quality: "320k", downloadToken: "tok" });
+    });
+    const result = await plugin.stream({ id: "t:wy:1", quality: "lossless" });
+    expect(result.type).toBe("m4a");
+    expect(result.quality).toBe("high");
+    expect(requests).toBe(1);
+  });
+
+  test("stream accepts wav as lossless and aac from the reported type", async () => {
+    configOff();
+    route("POST", "/api/music/url", () => response({ url: "https://cdn.example.com/a.wav", downloadToken: "tok" }));
+    const wav = await plugin.stream({ id: "t:wy:1", quality: "lossless" });
+    expect(wav.type).toBe("wav");
+    expect(wav.quality).toBe("lossless");
+    await plugin.setSetting({ key: "source" });
+    routes = routes.filter((item) => !(item.method === "POST" && item.path === "/api/music/url"));
+    route("POST", "/api/music/url", () =>
+      response({ url: "https://cdn.example.com/audio?token=1", type: "aac", quality: "128k", downloadToken: "tok" }),
+    );
+    const aac = await plugin.stream({ id: "t:wy:1", quality: "high" });
+    expect(aac.type).toBe("aac");
+    expect(aac.quality).toBe("standard");
+  });
+
+  test("album dates before 2001 in milliseconds read as their year", async () => {
+    configOff();
+    route("GET", "/api/music/search", (parsed) => {
+      expect(parsed.searchParams.get("type")).toBe("album");
+      return response([{ id: 1, name: "Old", picUrl: "https://x/a.jpg", artistName: "X", artistId: 9, publishTime: 631152000000 }]);
+    });
+    const result = await plugin.search({ query: "x", kind: "albums", offset: 0 });
+    expect(result.albums[0].released).toBe("1990-01-01");
+  });
+
+  test("a numeric interval under an hour is milliseconds, not seconds", async () => {
+    configOff();
+    route("GET", "/api/music/search", () => response([{ ...song, interval: 9000 }]));
+    const result = await plugin.search({ query: "x", kind: "tracks", offset: 0 });
+    expect(result.tracks[0].duration).toBe(9000);
+  });
+
+  test("a playlist without a total is read until a short page", async () => {
+    configOff();
+    const sizes = { 1: 100, 2: 100, 3: 20 };
+    route("GET", "/api/music/songList/detail", (parsed) => {
+      const page = Number(parsed.searchParams.get("page"));
+      const start = (page - 1) * 100;
+      return response({
+        list: Array.from({ length: sizes[page] || 0 }, (_, i) => ({ ...song, id: start + i, songmid: start + i })),
+        info: { name: "PL" },
+      });
+    });
+    const page = await plugin.playlist({ id: "p:wy:1" });
+    expect(page.tracks.length).toBe(220);
+    expect(page.trackCount).toBe(220);
+  });
+});
+
+describe("comments, suggest and session", () => {
+  test("comments map and paginate", async () => {
+    configOff();
+    route("POST", "/api/music/comment", (_parsed, init) => {
+      const body = JSON.parse(init.body);
+      expect(body.type).toBe("all");
+      return response({
+        comments: [
+          { id: "1", userName: "A", avatar: "https://x/a.jpg", text: "hi", time: 1700000000, likedCount: 3 },
+        ],
+        total: 21,
+      });
+    });
+    const result = await plugin.comments({ trackId: "t:wy:1", offset: 0 });
+    expect(result.comments[0].author).toBe("A");
+    expect(result.comments[0].time).toBe(1700000000000);
+    expect(result.comments[0].likes).toBe(3);
+    expect(result.more).toBe(true);
+  });
+
+  test("suggest returns tips, and nothing when the server fails", async () => {
+    configOff();
+    route("GET", "/api/music/tipSearch", () => response(["晴天", "晴天娃娃"]));
+    expect(await plugin.suggest({ query: "晴" })).toEqual(["晴天", "晴天娃娃"]);
+    routes = routes.filter((item) => item.path !== "/api/music/tipSearch");
+    route("GET", "/api/music/tipSearch", () => response({ message: "down" }, 500));
+    expect(await plugin.suggest({ query: "晴" })).toEqual([]);
+  });
+
+  test("signIn signs in and signOut forgets the user", async () => {
+    globalThis.host = makeHost({
+      server: "http://music.local:9527",
+      source: "wy",
+      username: "tester",
+      password: "secret",
+    });
+    await plugin.setSetting({ key: "server" });
+    accountRoutes({ defaultList: [], loveList: [], userList: [] });
+    route("POST", "/api/user/logout", () => plain("ok"));
+    const account = await plugin.signIn();
+    expect(account.name).toBe("tester");
+    expect(globalThis.host.__data.auth.signedOut).toBe(false);
+    await plugin.signOut();
+    expect(globalThis.host.__data.auth.signedOut).toBe(true);
+    expect(globalThis.host.__data.auth.userCookie).toBe("");
+    let error;
+    try {
+      await plugin.playlists();
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error?.code).toBe("signIn");
+  });
+});
+
+describe("playlist writes and library", () => {
+  test("create, rename, delete, add and remove round-trip", async () => {
+    globalThis.host = makeHost({
+      server: "http://music.local:9527",
+      source: "wy",
+      username: "tester",
+      password: "secret",
+    });
+    await plugin.setSetting({ key: "server" });
+    accountRoutes({
+      defaultList: [],
+      loveList: [],
+      userList: [{ id: "list_1", name: "我的歌单", list: [loveSong] }],
+    });
+    const otherSong = { ...song, id: 999, songmid: 999, name: "其他" };
+    route("GET", "/api/music/search", () => response([otherSong]));
+    const mutations = [];
+    route("POST", "/api/user/playlists", (_parsed, init) => {
+      mutations.push(JSON.parse(init.body));
+      return response({ success: true });
+    });
+    let addBody = null;
+    let removeBody = null;
+    route("POST", "/api/music/user/list/add", (_parsed, init) => {
+      addBody = JSON.parse(init.body);
+      return plain("添加成功");
+    });
+    route("POST", "/api/music/user/list/remove", (_parsed, init) => {
+      removeBody = JSON.parse(init.body);
+      return plain("删除成功");
+    });
+
+    const created = await plugin.createPlaylist({ name: "新歌单" });
+    expect(created.id).toMatch(/^u:list_/);
+    expect(mutations[0].action).toBe("create");
+    await plugin.renamePlaylist({ id: "u:list_1", name: "改名" });
+    expect(mutations[1]).toEqual({ action: "rename", id: "list_1", name: "改名" });
+    await plugin.deletePlaylist({ id: "u:list_1" });
+    expect(mutations[2]).toEqual({ action: "delete", id: "list_1" });
+
+    await plugin.search({ query: "其他", kind: "tracks", offset: 0 });
+    await plugin.addToPlaylist({ id: "u:list_1", trackIds: ["t:wy:999"] });
+    expect(addBody.listId).toBe("list_1");
+    expect(addBody.musicInfos[0].id).toBe(999);
+    await plugin.removeFromPlaylist({ id: "u:list_1", trackIds: ["t:wy:186016"] });
+    expect(removeBody.songIds).toEqual(["186016"]);
+  });
+
+  test("followArtist writes the library and savedAlbums reads it", async () => {
+    globalThis.host = makeHost({
+      server: "http://music.local:9527",
+      source: "wy",
+      username: "tester",
+      password: "secret",
+    });
+    await plugin.setSetting({ key: "server" });
+    accountRoutes({ defaultList: [], loveList: [], userList: [] });
+    route("GET", "/api/music/artistDetail", () =>
+      response({ id: 6452, name: "周杰伦", avatar: "https://x/a.jpg" }),
+    );
+    route("GET", "/api/music/artistSongs", () => response({ list: [song], total: 1 }));
+    route("GET", "/api/music/artistAlbums", () => response({ list: [] }));
+    route("GET", "/api/user/library/artists", () => response([]));
+    route("GET", "/api/user/library/albums", () =>
+      response([{ id: "1", name: "叶惠美", source: "wy", singer: "周杰伦", picUrl: "https://x/a.jpg", publishTime: 1057017600000 }]),
+    );
+    let saved = null;
+    route("POST", "/api/user/library/compare-and-swap", (_parsed, init) => {
+      saved = JSON.parse(init.body);
+      return response({ success: true });
+    });
+    await plugin.followArtist({ id: "ar:wy:6452", on: true });
+    expect(saved.kind).toBe("artists");
+    expect(saved.next[0].id).toBe("6452");
+
+    const albums = await plugin.savedAlbums({ offset: 0 });
+    expect(albums.albums[0].released).toBe("2003-07-01");
+    expect(albums.albums[0].saved).toBe(true);
+  });
+
+  test("a 409 from the compare-and-swap is retried once", async () => {
+    globalThis.host = makeHost({
+      server: "http://music.local:9527",
+      source: "wy",
+      username: "tester",
+      password: "secret",
+    });
+    await plugin.setSetting({ key: "server" });
+    const otherSong = { ...song, id: 999, songmid: 999, name: "其他" };
+    accountRoutes({
+      defaultList: [],
+      loveList: [],
+      userList: [{ id: "list_1", name: "我的歌单", list: [song, otherSong] }],
+    });
+    let attempts = 0;
+    let saved = null;
+    route("POST", "/api/user/list/compare-and-swap", (_parsed, init) => {
+      attempts += 1;
+      if (attempts === 1) return response({ message: "conflict" }, 409);
+      saved = JSON.parse(init.body).next;
+      return response({ success: true });
+    });
+    await plugin.movePlaylistTrack({ id: "u:list_1", from: 0, to: 1 });
+    expect(attempts).toBe(2);
+    expect(saved.userList.find((list) => list.id === "list_1").list.map((item) => item.name)).toEqual(["其他", "晴天"]);
+  });
+});
+
+describe("old servers", () => {
+  test("playback settings default when both endpoints are missing", async () => {
+    globalThis.host = makeHost({ server: "http://music.local:9527", username: "tester", password: "secret" });
+    await plugin.setSetting({ key: "server" });
+    accountRoutes({ defaultList: [], loveList: [], userList: [] });
+    routes = routes.filter((item) => item.path !== "/api/user/playback-settings");
+    route("GET", "/api/user/playback-settings", () => response({ message: "not found" }, 404));
+    route("GET", "/api/user/settings", () => response({ message: "not found" }, 404));
+    let requestedSource = "";
+    route("GET", "/api/music/search", (parsed) => {
+      requestedSource = parsed.searchParams.get("source");
+      return response([song]);
+    });
+    const result = await plugin.search({ query: "x", kind: "tracks", offset: 0 });
+    expect(requestedSource).toBe("wy");
+    expect(result.tracks.length).toBe(1);
   });
 });

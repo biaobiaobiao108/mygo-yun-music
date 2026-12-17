@@ -1,8 +1,8 @@
 {
   "id": "yun-music",
   "name": "YunLu Music",
-  "version": "1.1.2",
-  "minAppVersion": "0.1.8",
+  "version": "1.2.0",
+  "minAppVersion": "0.1.18",
   "main": "index.js",
   "playback": "stream",
   "permissions": {
@@ -17,6 +17,12 @@
     {
       "key": "source",
       "label": "Source",
+      "type": "select",
+      "options": [
+        { "value": "", "label": "Follow server default" },
+        { "value": "wy", "label": "wy (NetEase)" },
+        { "value": "tx", "label": "tx (QQ Music)" }
+      ],
       "help": "Optional wy or tx override. Leave empty to use the source selected in the YunLu Music web player."
     },
     {
@@ -27,11 +33,13 @@
     {
       "key": "password",
       "label": "Password",
+      "type": "password",
       "help": "Stored on this computer by MyGo Music."
     },
     {
       "key": "playerPassword",
       "label": "Player password",
+      "type": "password",
       "help": "Only if the server asks for a password before playing music."
     }
   ],

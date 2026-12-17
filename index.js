@@ -19,6 +19,8 @@ const PLAYBACK_CACHE_TTL = 5 * 60_000;
 const PLAYBACK_CACHE_CAP = 100;
 const SONG_URL_TTL = 5 * 60_000;
 const SONG_URL_CAP = 16;
+// The host gives a plugin call 30s; keep multi-request work inside it.
+const CALL_BUDGET = 25_000;
 
 function setting(key) {
   return String(host.setting(key) || "");
@@ -51,6 +53,7 @@ let songUrlCache = new Map();
 let queuedCache = new Set();
 let playerLoginPending = null;
 let userLoginPending = null;
+let songsSaveTimer = null;
 
 function auth() {
   if (!authState) {
@@ -77,7 +80,12 @@ function songs() {
 }
 
 function saveSongs() {
-  host.storage.set("songs", songs());
+  // Coalesce bursts: storage is rewritten whole, and this cache is best-effort.
+  if (songsSaveTimer) return;
+  songsSaveTimer = setTimeout(() => {
+    songsSaveTimer = null;
+    host.storage.set("songs", songs());
+  }, 1000);
 }
 
 function resetAuth() {
@@ -110,6 +118,10 @@ function resetPlayerAuth() {
 
 function resetSongs() {
   songState = {};
+  if (songsSaveTimer) {
+    clearTimeout(songsSaveTimer);
+    songsSaveTimer = null;
+  }
   host.storage.remove("songs");
 }
 
@@ -412,7 +424,8 @@ function parseInterval(value) {
   if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(text)) {
     const number = Number(value);
     if (!Number.isFinite(number) || number <= 0) return 0;
-    return number > 10000 ? Math.round(number) : Math.round(number * 1000);
+    // A song's length in seconds stays under about an hour; larger is milliseconds.
+    return number > 3600 ? Math.round(number) : Math.round(number * 1000);
   }
   const parts = text.split(":").map(Number);
   if (!parts.length || parts.some((part) => !Number.isFinite(part))) return 0;
@@ -423,10 +436,11 @@ function parseInterval(value) {
 
 function dateOnly(value) {
   if (value === null || value === undefined || value === "") return "";
-  if (typeof value === "number" || /^\d+$/.test(String(value))) {
+  if (typeof value === "number" || /^-?\d+$/.test(String(value))) {
     const number = Number(value);
-    if (!Number.isFinite(number) || number <= 0) return "";
-    const date = new Date(number < 1e12 ? number * 1000 : number);
+    if (!Number.isFinite(number) || number === 0) return "";
+    // <1e11 is seconds (up to 1973+); >=1e11 is milliseconds, even for old dates.
+    const date = new Date(Math.abs(number) >= 1e11 ? number : number * 1000);
     return Number.isNaN(date.getTime()) ? "" : date.toISOString().slice(0, 10);
   }
   return String(value).slice(0, 10);
@@ -482,7 +496,8 @@ function toAlbum(item, source) {
   const image = absoluteUrl(item?.picUrl ?? item?.img ?? item?.cover ?? item?.album?.picUrl);
   const artistName = String(item?.artistName ?? item?.singer ?? "").trim();
   const artistRaw = item?.artistId ?? item?.artistMid ?? item?.singerId ?? item?.singerMid ?? "";
-  const artists = toArtists(artistName, source);
+  const artists =
+    Array.isArray(item?.artists) && item.artists.length ? toArtists(item.artists, source) : toArtists(artistName, source);
   if (artists.length && artistRaw) {
     artists[0] = {
       ...artists[0],
@@ -548,7 +563,7 @@ function toUserPlaylist(item) {
 
 function toComment(item) {
   let time = Number(item?.time) || 0;
-  if (time > 0 && time < 1e12) time *= 1000;
+  if (time > 0 && time < 1e11) time *= 1000;
   return {
     id: String(item?.id ?? ""),
     author: String(item?.userName ?? item?.author ?? "").trim(),
@@ -648,7 +663,13 @@ function decode(result) {
       .trim()
       .slice(0, 500) || `HTTP ${result.status}`;
   if (result.status === 401) throw fail("signIn", message);
-  if (result.status === 403 || result.status === 404 || result.status === 422 || result.status === 429) {
+  if (
+    result.status === 403 ||
+    result.status === 404 ||
+    result.status === 409 ||
+    result.status === 422 ||
+    result.status === 429
+  ) {
     const error = fail("unavailable", message);
     error.status = result.status;
     throw error;
@@ -885,7 +906,13 @@ async function playbackSettings() {
       return normalizePlaybackSettings(await api("/api/user/playback-settings", options));
     } catch (error) {
       if (error?.status !== 404) throw error;
-      return normalizePlaybackSettings(await api("/api/user/settings", options));
+      try {
+        return normalizePlaybackSettings(await api("/api/user/settings", options));
+      } catch (legacyError) {
+        // Servers with neither endpoint: fall back to the defaults.
+        if (legacyError?.status !== 404) throw legacyError;
+        return normalizePlaybackSettings(null);
+      }
     }
   })()
     .then((settings) => {
@@ -939,6 +966,7 @@ async function enqueuePlaybackCache(id) {
     await api("/api/music/cache/queue", {
       method: "POST",
       user: true,
+      timeout: 10_000,
       body: {
         tasks: [
           {
@@ -962,10 +990,17 @@ async function enqueuePlaybackCache(id) {
 }
 
 function setLibrary(kind, list) {
-  const slot = libraryCache[kind];
-  slot.data = list;
-  slot.at = Date.now();
-  slot.pending = null;
+  // Replace the slot so an in-flight fetch cannot overwrite this newer data.
+  libraryCache[kind] = { at: Date.now(), data: list, pending: null };
+}
+
+async function withCasRetry(run) {
+  try {
+    return await run();
+  } catch (error) {
+    if (error?.status !== 409) throw error;
+    return run();
+  }
 }
 
 async function boardsFor(source) {
@@ -1025,16 +1060,16 @@ async function discoverFor(source) {
   return pending;
 }
 
-function albumRaw(item) {
-  const source = String(item?.source || sourceId()).trim() || sourceId();
+function albumRaw(item, fallback) {
+  const source = String(item?.source || fallback || sourceId()).trim() || sourceId();
   return {
     source,
     raw: stripSourcePrefix(item?.albumId ?? item?.albumMid ?? item?.id ?? item?.mid ?? "", source),
   };
 }
 
-function artistRaw(item) {
-  const source = String(item?.source || sourceId()).trim() || sourceId();
+function artistRaw(item, fallback) {
+  const source = String(item?.source || fallback || sourceId()).trim() || sourceId();
   return {
     source,
     raw: stripSourcePrefix(
@@ -1047,10 +1082,11 @@ function artistRaw(item) {
 async function savedAlbumKeys() {
   if (!hasAccount()) return new Set();
   try {
+    const fallback = await configuredSource().catch(() => sourceId());
     const items = await library("albums");
     const keys = new Set();
     for (const item of items) {
-      const info = albumRaw(item);
+      const info = albumRaw(item, fallback);
       if (info.raw) keys.add(`${info.source}:${info.raw}`);
     }
     return keys;
@@ -1062,10 +1098,11 @@ async function savedAlbumKeys() {
 async function followedArtistKeys() {
   if (!hasAccount()) return new Set();
   try {
+    const fallback = await configuredSource().catch(() => sourceId());
     const items = await library("artists");
     const keys = new Set();
     for (const item of items) {
-      const info = artistRaw(item);
+      const info = artistRaw(item, fallback);
       if (info.raw) keys.add(`${info.source}:${info.raw}`);
     }
     return keys;
@@ -1088,15 +1125,15 @@ async function savedPlaylistKeys() {
   }
 }
 
-function sameAlbum(item, source, raw, name) {
-  const info = albumRaw(item);
+function sameAlbum(item, source, raw, name, fallback) {
+  const info = albumRaw(item, fallback);
   if (info.source !== source) return false;
   if (raw && info.raw) return String(info.raw) === String(raw);
   return Boolean(name && String(item?.name ?? item?.albumName ?? "").trim() === name);
 }
 
-function sameArtist(item, source, raw, name) {
-  const info = artistRaw(item);
+function sameArtist(item, source, raw, name, fallback) {
+  const info = artistRaw(item, fallback);
   if (info.source !== source) return false;
   if (raw && info.raw) return String(info.raw) === String(raw);
   return Boolean(name && String(item?.name ?? item?.singer ?? "").trim() === name);
@@ -1130,7 +1167,9 @@ async function albumPage(id) {
     const list = await api("/api/music/search", {
       query: { name, source, type: "album", limit: 10, page: 1 },
     });
-    const first = Array.isArray(list) ? list[0] : null;
+    const first =
+      (Array.isArray(list) ? list.find((item) => String(item?.name ?? item?.albumName ?? "").trim() === name) : null) ||
+      (Array.isArray(list) ? list[0] : null);
     if (!first) throw fail("unavailable", tr("No matching album found."));
     raw = stripSourcePrefix(first.id ?? first.albumId ?? first.albumMid ?? "", source);
     name = String(first.name ?? name);
@@ -1150,6 +1189,7 @@ async function albumPage(id) {
     released = dateOnly(first.publishTime);
   }
   if (!raw) throw fail("unavailable", tr("The album wasn't found."));
+  const savedPromise = isSavedAlbum(source, raw);
   const data = await api("/api/music/albumSongs", {
     query: { source, id: raw },
   });
@@ -1163,7 +1203,7 @@ async function albumPage(id) {
     artists: artists.length ? artists : toArtists(first?.singer ?? first?.artists, source),
     released: dateOnly(data?.publishTime) || released,
   };
-  album.saved = await isSavedAlbum(source, raw);
+  album.saved = await savedPromise;
   return { album, tracks: list.map(toTrack) };
 }
 
@@ -1178,15 +1218,18 @@ async function artistPage(id) {
     const list = await api("/api/music/search", {
       query: { name, source, type: "singer", limit: 10, page: 1 },
     });
-    const first = Array.isArray(list) ? list[0] : null;
+    const first =
+      (Array.isArray(list) ? list.find((item) => String(item?.name ?? item?.singer ?? "").trim() === name) : null) ||
+      (Array.isArray(list) ? list[0] : null);
     if (!first) throw fail("unavailable", tr("No matching artist found."));
     raw = stripSourcePrefix(first.id ?? first.artistId ?? first.artistMid ?? "", source);
     name = String(first.name ?? name);
     image = absoluteUrl(first.picUrl ?? first.avatar ?? first.img);
   }
   if (!raw) throw fail("unavailable", tr("The artist wasn't found."));
+  const followingPromise = isFollowedArtist(source, raw);
   const [detail, firstPage, secondPage, albums] = await Promise.all([
-    api("/api/music/artistDetail", { query: { source, id: raw } }),
+    api("/api/music/artistDetail", { query: { source, id: raw } }).catch(() => null),
     api("/api/music/artistSongs", {
       query: { source, id: raw, page: 1, limit: LIST_PAGE, order: "hot" },
     }),
@@ -1214,9 +1257,9 @@ async function artistPage(id) {
   const artist = {
     id: artistIdFor(source, raw),
     name: String(detail?.name || name || "").trim(),
-    imageUrl: absoluteUrl(detail?.avatar || image),
+    imageUrl: absoluteUrl(detail?.avatar || detail?.picUrl || image),
   };
-  artist.following = await isFollowedArtist(source, raw);
+  artist.following = await followingPromise;
   const albumItems = albums && Array.isArray(albums.list) ? albums.list : [];
   return {
     artist,
@@ -1225,67 +1268,95 @@ async function artistPage(id) {
   };
 }
 
-async function onlinePlaylist(source, raw) {
-  let all = [];
-  let total = 0;
-  let info = {};
-  let complete = true;
-  for (let page = 1; page <= 5; page += 1) {
-    let data;
-    try {
-      data = await api("/api/music/songList/detail", {
-        query: { source, id: raw, page, limit: LIST_PAGE },
-      });
-    } catch (error) {
-      if (error?.code === "signIn" || error?.code === "setup") throw error;
-      if (page > 1) {
-        complete = false;
-        break;
-      }
-      const cached = lookupPlaylist(source, raw);
-      const message = tr("Playlist details are temporarily unavailable.");
-      console.warn("YunLu Music: couldn't load playlist details:", error?.message || error);
-      return {
-        info: cached
-          ? {
-              name: cached.name,
-              img: cached.imageUrl,
-              desc: [cached.description, message].filter(Boolean).join("\n"),
-              author: cached.owner,
-            }
-          : { desc: message },
-        songs: [],
-        total: cached?.trackCount || 0,
-        complete: false,
-      };
-    }
-    const list = Array.isArray(data?.list) ? data.list : [];
-    all = all.concat(list);
-    total = Number(data?.total) || all.length;
-    if (data?.info && typeof data.info === "object") info = data.info;
-    if (list.length < LIST_PAGE || all.length >= total || all.length >= PLAYLIST_CAP) break;
+function pageTimeout(deadline) {
+  return Math.max(1000, Math.min(HTTP_TIMEOUT, deadline - Date.now()));
+}
+
+// Fetch up to PLAYLIST_CAP tracks. Page 1 gives the total (when the server
+// sends one); the rest are fetched in parallel. Without a total, pages are
+// taken until the first short or failed one. With degrade, a failed later
+// page keeps the pages before it and reports complete: false.
+async function fetchPaged(fetchPage, degrade = false) {
+  const deadline = Date.now() + CALL_BUDGET;
+  const first = await fetchPage(1, pageTimeout(deadline));
+  const firstList = Array.isArray(first?.list) ? first.list : [];
+  let all = [...firstList];
+  let info = first?.info && typeof first.info === "object" ? first.info : {};
+  const serverTotal = Number(first?.total) || 0;
+  if (
+    firstList.length < LIST_PAGE ||
+    all.length >= PLAYLIST_CAP ||
+    (serverTotal > 0 && all.length >= serverTotal)
+  ) {
+    return { songs: all.slice(0, PLAYLIST_CAP), total: serverTotal || all.length, info, complete: true };
   }
-  if (!complete) {
+  const pageCount =
+    serverTotal > 0 ? Math.min(5, Math.ceil(Math.min(serverTotal, PLAYLIST_CAP) / LIST_PAGE)) : 5;
+  const rest = await Promise.all(
+    Array.from({ length: pageCount - 1 }, (_, i) => i + 2).map(async (page) => {
+      try {
+        const data = await fetchPage(page, pageTimeout(deadline));
+        return { list: Array.isArray(data?.list) ? data.list : [], info: data?.info };
+      } catch (error) {
+        if (serverTotal > 0 && !degrade) throw error;
+        return null;
+      }
+    }),
+  );
+  let complete = true;
+  for (const entry of rest) {
+    if (!entry) {
+      complete = false;
+      break;
+    }
+    if (entry.info && typeof entry.info === "object") info = entry.info;
+    all = all.concat(entry.list);
+    if (entry.list.length < LIST_PAGE || all.length >= PLAYLIST_CAP) break;
+  }
+  return { songs: all.slice(0, PLAYLIST_CAP), total: serverTotal || all.length, info, complete };
+}
+
+async function onlinePlaylist(source, raw) {
+  let result;
+  try {
+    result = await fetchPaged(
+      (page, timeout) =>
+        api("/api/music/songList/detail", { query: { source, id: raw, page, limit: LIST_PAGE }, timeout }),
+      true,
+    );
+  } catch (error) {
+    if (error?.code === "signIn" || error?.code === "setup") throw error;
+    const cached = lookupPlaylist(source, raw);
+    const message = tr("Playlist details are temporarily unavailable.");
+    console.warn("YunLu Music: couldn't load playlist details:", error?.message || error);
+    return {
+      info: cached
+        ? {
+            name: cached.name,
+            img: cached.imageUrl,
+            desc: [cached.description, message].filter(Boolean).join("\n"),
+            author: cached.owner,
+          }
+        : { desc: message },
+      songs: [],
+      total: cached?.trackCount || 0,
+      complete: false,
+    };
+  }
+  rememberSongs(result.songs);
+  let info = result.info;
+  if (!result.complete) {
     const message = tr("Playlist details are temporarily unavailable.");
     info = { ...info, desc: [info.desc, message].filter(Boolean).join("\n") };
   }
-  rememberSongs(all);
-  return { info, songs: all.slice(0, PLAYLIST_CAP), total, complete };
+  return { info, songs: result.songs, total: result.total, complete: result.complete };
 }
 
 async function boardDetail(source, raw) {
-  let all = [];
-  let total = 0;
-  for (let page = 1; page <= 5; page += 1) {
-    const data = await api("/api/music/leaderboard/list", {
-      query: { source, bangid: raw, page, limit: LIST_PAGE },
-    });
-    const list = Array.isArray(data?.list) ? data.list : [];
-    all = all.concat(list);
-    total = Number(data?.total) || all.length;
-    if (list.length < LIST_PAGE || all.length >= total || all.length >= PLAYLIST_CAP) break;
-  }
-  rememberSongs(all);
+  const result = await fetchPaged((page, timeout) =>
+    api("/api/music/leaderboard/list", { query: { source, bangid: raw, page, limit: LIST_PAGE }, timeout }),
+  );
+  rememberSongs(result.songs);
   const boards = await boardsFor(source).catch(() => []);
   const board = boards.find((item) => {
     const parsed = parseEntityId(item.id, "b");
@@ -1294,8 +1365,8 @@ async function boardDetail(source, raw) {
   return {
     name: board?.name || tr("Chart"),
     imageUrl: board?.imageUrl || "",
-    songs: all.slice(0, PLAYLIST_CAP),
-    total,
+    songs: result.songs,
+    total: result.total,
   };
 }
 
@@ -1309,6 +1380,7 @@ export async function setSetting({ key }) {
   }
   if (name === "username" || name === "password") {
     resetUserAuth();
+    resetSongs();
     clearCaches();
     return;
   }
@@ -1453,24 +1525,22 @@ export async function home() {
   const source = await configuredSource();
   const sections = [];
   if (hasAccount()) {
-    try {
-      const tracks = await recent();
-      if (tracks.length)
-        sections.push({
-          title: tr("Recently Played"),
-          tracks: tracks.slice(0, 10),
-          morePage: "recent",
-        });
-    } catch {}
-    try {
-      const lists = await playlists();
-      if (lists.length)
-        sections.push({
-          title: tr("Your Playlists"),
-          playlists: lists.slice(0, 12),
-          morePage: "playlists",
-        });
-    } catch {}
+    const [recentTracks, lists] = await Promise.all([
+      recent().catch(() => []),
+      playlists().catch(() => []),
+    ]);
+    if (recentTracks.length)
+      sections.push({
+        title: tr("Recently Played"),
+        tracks: recentTracks.slice(0, 10),
+        morePage: "recent",
+      });
+    if (lists.length)
+      sections.push({
+        title: tr("Your Playlists"),
+        playlists: lists.slice(0, 12),
+        morePage: "playlists",
+      });
   }
   const results = await Promise.all([
     boardsFor(source).then(
@@ -1560,6 +1630,7 @@ export async function playlist({ id }) {
   }
   const online = parseEntityId(text, "p");
   if (online) {
+    const savedPromise = isSavedPlaylist(online.source, online.raw);
     const detail = await onlinePlaylist(online.source, online.raw);
     return {
       id: text,
@@ -1568,13 +1639,14 @@ export async function playlist({ id }) {
       description: String(detail.info.desc || ""),
       owner: String(detail.info.author || ""),
       trackCount: detail.total || detail.songs.length,
-      saved: await isSavedPlaylist(online.source, online.raw),
+      saved: await savedPromise,
       tracks: detail.songs.map(toTrack),
       complete: detail.complete !== false,
     };
   }
   const board = parseEntityId(text, "b");
   if (board) {
+    const savedPromise = isSavedPlaylist(board.source, board.raw);
     const detail = await boardDetail(board.source, board.raw);
     return {
       id: text,
@@ -1582,7 +1654,7 @@ export async function playlist({ id }) {
       imageUrl: detail.imageUrl,
       description: tr("Chart"),
       trackCount: detail.total || detail.songs.length,
-      saved: await isSavedPlaylist(board.source, board.raw),
+      saved: await savedPromise,
       tracks: detail.songs.map(toTrack),
     };
   }
@@ -1647,10 +1719,10 @@ export async function addToPlaylist({ id, trackIds }) {
   const songs = [];
   for (const trackId of trackIds || []) {
     const song = lookupSong(trackId);
-    if (!song) throw fail("unavailable", tr("Search for this song again before adding it to a playlist."));
+    if (!song) throw fail("unavailable", tr("Open or play this song first, then try again."));
     songs.push(songForList(song));
   }
-  if (!songs.length) throw fail("unavailable", tr("Search for this song again before adding it to a playlist."));
+  if (!songs.length) throw fail("unavailable", tr("Open or play this song first, then try again."));
   await api("/api/music/user/list/add", {
     method: "POST",
     user: true,
@@ -1676,6 +1748,9 @@ export async function removeFromPlaylist({ id, trackIds }) {
     .filter((song) => keys.has(songKey(song)))
     .map(musicInfoId)
     .filter(Boolean);
+  if (!songIds.length && (trackIds || []).length) {
+    throw fail("unavailable", tr("None of those songs is in this playlist."));
+  }
   if (!songIds.length) return;
   await api("/api/music/user/list/remove", {
     method: "POST",
@@ -1688,25 +1763,32 @@ export async function removeFromPlaylist({ id, trackIds }) {
 export async function movePlaylistTrack({ id, from, to }) {
   const raw = parseUserListId(id);
   if (!raw) throw fail("unavailable", tr("The playlist wasn't found."));
-  const expected = await userList(true);
-  const data = JSON.parse(JSON.stringify(expected));
-  const item = (data.userList || []).find((entry) => String(entry.id) === raw);
-  if (!item || !Array.isArray(item.list)) throw fail("unavailable", tr("The playlist wasn't found."));
-  const own = !item.source;
-  const list = own ? item.list.slice().reverse() : item.list.slice();
   const start = Number(from);
   const end = Number(to);
-  if (!Number.isInteger(start) || !Number.isInteger(end)) return;
-  if (start < 0 || start >= list.length || end < 0 || end > list.length || start === end) return;
-  const [moved] = list.splice(start, 1);
-  list.splice(end, 0, moved);
-  item.list = own ? list.reverse() : list;
-  await api("/api/user/list/compare-and-swap", {
-    method: "POST",
-    user: true,
-    body: { expected, next: data },
+  if (!Number.isInteger(start) || !Number.isInteger(end)) {
+    throw fail("unavailable", tr("That position is not in this playlist."));
+  }
+  await withCasRetry(async () => {
+    const expected = await userList(true);
+    const data = JSON.parse(JSON.stringify(expected));
+    const item = (data.userList || []).find((entry) => String(entry.id) === raw);
+    if (!item || !Array.isArray(item.list)) throw fail("unavailable", tr("The playlist wasn't found."));
+    const own = !item.source;
+    const list = own ? item.list.slice().reverse() : item.list.slice();
+    if (start < 0 || start >= list.length || end < 0 || end > list.length) {
+      throw fail("unavailable", tr("That position is not in this playlist."));
+    }
+    if (start === end) return;
+    const [moved] = list.splice(start, 1);
+    list.splice(end, 0, moved);
+    item.list = own ? list.reverse() : list;
+    await api("/api/user/list/compare-and-swap", {
+      method: "POST",
+      user: true,
+      body: { expected, next: data },
+    });
+    clearListCache();
   });
-  clearListCache();
 }
 
 export async function savePlaylist({ id, on }) {
@@ -1787,7 +1869,7 @@ export async function like({ id, on }) {
   const existing = love.find((song) => songKey(song) === key);
   if (on && !existing) {
     const song = lookupSong(id);
-    if (!song) throw fail("unavailable", tr("Search for this song again before liking it."));
+    if (!song) throw fail("unavailable", tr("Open or play this song first, then try again."));
     await api("/api/music/user/list/add", {
       method: "POST",
       user: true,
@@ -1829,6 +1911,7 @@ export async function played({ id }) {
     await api("/api/user/play-history/events", {
       method: "POST",
       user: true,
+      timeout: 10_000,
       body: {
         events: [
           {
@@ -1844,6 +1927,7 @@ export async function played({ id }) {
       await api("/api/user/play-history", {
         method: "POST",
         user: true,
+        timeout: 10_000,
         body: { items: [item] },
       });
     } catch {}
@@ -1852,8 +1936,8 @@ export async function played({ id }) {
   }
 }
 
-function toLibraryAlbum(item) {
-  const source = String(item?.source || sourceId()).trim() || sourceId();
+function toLibraryAlbum(item, fallback) {
+  const source = String(item?.source || fallback || sourceId()).trim() || sourceId();
   const raw = stripSourcePrefix(item?.albumId ?? item?.albumMid ?? item?.id ?? item?.mid ?? "", source);
   const name = String(item?.name ?? item?.albumName ?? "").trim();
   return {
@@ -1867,11 +1951,12 @@ function toLibraryAlbum(item) {
 }
 
 export async function savedAlbums({ offset }) {
+  const fallback = await configuredSource().catch(() => sourceId());
   const items = await library("albums");
   const start = Math.max(0, Number(offset) || 0);
   const page = items.slice(start, start + LIST_PAGE);
   return {
-    albums: page.map(toLibraryAlbum),
+    albums: page.map((item) => toLibraryAlbum(item, fallback)),
     more: start + LIST_PAGE < items.length,
   };
 }
@@ -1879,73 +1964,85 @@ export async function savedAlbums({ offset }) {
 export async function saveAlbum({ id, on }) {
   const parsed = parseEntityId(id, "al");
   if (!parsed) throw fail("unavailable", tr("The album wasn't found."));
+  const fallback = await configuredSource().catch(() => sourceId());
   if (on) {
     const page = await albumPage(id);
     const real = parseEntityId(page.album.id, "al");
     if (!real) throw fail("unavailable", tr("The album wasn't found."));
-    const items = [...(await library("albums", true))];
-    if (items.some((item) => sameAlbum(item, real.source, real.raw, page.album.name))) return;
-    items.push({
-      id: real.raw,
-      name: page.album.name,
-      albumName: page.album.name,
-      singer: (page.album.artists || []).map((artist) => artist.name).join("、"),
-      picUrl: page.album.imageUrl,
-      publishTime: page.album.released,
-      source: real.source,
+    await withCasRetry(async () => {
+      const items = [...(await library("albums", true))];
+      if (items.some((item) => sameAlbum(item, real.source, real.raw, page.album.name, fallback))) return;
+      const expected = items.slice();
+      items.push({
+        id: real.raw,
+        name: page.album.name,
+        albumName: page.album.name,
+        singer: (page.album.artists || []).map((artist) => artist.name).join("、"),
+        picUrl: page.album.imageUrl,
+        publishTime: page.album.released,
+        source: real.source,
+      });
+      await api("/api/user/library/compare-and-swap", {
+        method: "POST",
+        user: true,
+        body: { kind: "albums", expected, next: items },
+      });
+      setLibrary("albums", items);
     });
+    return;
+  }
+  await withCasRetry(async () => {
+    const items = [...(await library("albums", true))];
+    const next = items.filter((item) => !sameAlbum(item, parsed.source, parsed.raw, parsed.name, fallback));
+    if (next.length === items.length) return;
     await api("/api/user/library/compare-and-swap", {
       method: "POST",
       user: true,
-      body: { kind: "albums", expected: items.slice(0, -1), next: items },
+      body: { kind: "albums", expected: items, next },
     });
-    setLibrary("albums", items);
-    return;
-  }
-  const items = [...(await library("albums", true))];
-  const next = items.filter((item) => !sameAlbum(item, parsed.source, parsed.raw, parsed.name));
-  if (next.length === items.length) return;
-  await api("/api/user/library/compare-and-swap", {
-    method: "POST",
-    user: true,
-    body: { kind: "albums", expected: items, next },
+    setLibrary("albums", next);
   });
-  setLibrary("albums", next);
 }
 
 export async function followArtist({ id, on }) {
   const parsed = parseEntityId(id, "ar");
   if (!parsed) throw fail("unavailable", tr("The artist wasn't found."));
+  const fallback = await configuredSource().catch(() => sourceId());
   if (on) {
     const page = await artistPage(id);
     const real = parseEntityId(page.artist.id, "ar");
     if (!real) throw fail("unavailable", tr("The artist wasn't found."));
-    const items = [...(await library("artists", true))];
-    if (items.some((item) => sameArtist(item, real.source, real.raw, page.artist.name))) return;
-    items.push({
-      id: real.raw,
-      name: page.artist.name,
-      singer: page.artist.name,
-      picUrl: page.artist.imageUrl,
-      source: real.source,
+    await withCasRetry(async () => {
+      const items = [...(await library("artists", true))];
+      if (items.some((item) => sameArtist(item, real.source, real.raw, page.artist.name, fallback))) return;
+      const expected = items.slice();
+      items.push({
+        id: real.raw,
+        name: page.artist.name,
+        singer: page.artist.name,
+        picUrl: page.artist.imageUrl,
+        source: real.source,
+      });
+      await api("/api/user/library/compare-and-swap", {
+        method: "POST",
+        user: true,
+        body: { kind: "artists", expected, next: items },
+      });
+      setLibrary("artists", items);
     });
+    return;
+  }
+  await withCasRetry(async () => {
+    const items = [...(await library("artists", true))];
+    const next = items.filter((item) => !sameArtist(item, parsed.source, parsed.raw, parsed.name, fallback));
+    if (next.length === items.length) return;
     await api("/api/user/library/compare-and-swap", {
       method: "POST",
       user: true,
-      body: { kind: "artists", expected: items.slice(0, -1), next: items },
+      body: { kind: "artists", expected: items, next },
     });
-    setLibrary("artists", items);
-    return;
-  }
-  const items = [...(await library("artists", true))];
-  const next = items.filter((item) => !sameArtist(item, parsed.source, parsed.raw, parsed.name));
-  if (next.length === items.length) return;
-  await api("/api/user/library/compare-and-swap", {
-    method: "POST",
-    user: true,
-    body: { kind: "artists", expected: items, next },
+    setLibrary("artists", next);
   });
-  setLibrary("artists", next);
 }
 
 export async function lyrics({ id }) {
@@ -2012,12 +2109,23 @@ function qualityAttempts(quality, degrade = true) {
   return degrade ? attempts : attempts.slice(0, 1);
 }
 
-function audioType(url, quality) {
+function audioType(url, quality, data) {
   const path = String(url).split(/[?#]/)[0].toLowerCase();
   if (path.endsWith(".flac")) return "flac";
   if (path.endsWith(".mp3")) return "mp3";
   if (path.endsWith(".ogg") || path.endsWith(".oga")) return "ogg";
-  if (/\.(m4a|aac|opus|wav|ape)$/.test(path)) return "";
+  if (path.endsWith(".m4a")) return "m4a";
+  if (path.endsWith(".aac")) return "aac";
+  if (path.endsWith(".wav")) return "wav";
+  if (/\.(opus|ape)$/.test(path)) return "";
+  // Extension-less addresses: trust the type the server reported, if any.
+  const reported = String(data?.type ?? data?.format ?? data?.ext ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, "");
+  if (reported === "oga") return "ogg";
+  if (["mp3", "flac", "ogg", "m4a", "aac", "wav"].includes(reported)) return reported;
+  if (reported === "opus" || reported === "ape") return "";
   return quality === "flac" ? "flac" : "mp3";
 }
 
@@ -2028,7 +2136,7 @@ function playbackQuality(type, reported, fallback) {
   }
   if (value === "128k" || value === "standard") return { level: "standard", cache: "128k" };
   if (value === "320k" || value === "high") return { level: "high", cache: "320k" };
-  if (type === "flac") return { level: "lossless", cache: "flac" };
+  if (type === "flac" || type === "wav") return { level: "lossless", cache: "flac" };
   return { level: fallback === "128k" ? "standard" : "high", cache: fallback };
 }
 
@@ -2053,26 +2161,43 @@ export async function stream({ id, quality }) {
   const parsed = parseTrackId(id);
   let song = lookupSong(id);
   if (!song) song = { source: parsed.source, songmid: parsed.songmid };
-  const settings = await playbackSettings();
+  const deadline = Date.now() + CALL_BUDGET;
   const requested = String(quality || "").toLowerCase();
-  const requestedQuality = ["hires", "flac", "320k", "128k", "lossless", "high", "standard"].includes(requested)
+  const knownQuality = ["hires", "flac", "320k", "128k", "lossless", "high", "standard"].includes(requested)
     ? requested
-    : settings.preferredQuality;
-  const cacheKey = `${id}:${requestedQuality}`;
-  const cached = songUrlCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < SONG_URL_TTL) {
-    songUrlCache.delete(cacheKey);
-    songUrlCache.set(cacheKey, cached);
+    : "";
+  const cachedFor = (cacheQuality) => {
+    const key = `${id}:${cacheQuality}`;
+    const cached = songUrlCache.get(key);
+    if (!cached) return null;
+    if (Date.now() - cached.at >= SONG_URL_TTL) {
+      songUrlCache.delete(key);
+      return null;
+    }
+    songUrlCache.delete(key);
+    songUrlCache.set(key, cached);
     rememberPlayback(id, { ...cached.playback, at: Date.now() });
     const cookie = cookieHeader();
     return {
       ...cached.result,
       headers: cookie && cached.result.url.startsWith(`${serverBase()}/`) ? { Cookie: cookie } : undefined,
     };
+  };
+  if (knownQuality) {
+    const hit = cachedFor(knownQuality);
+    if (hit) return hit;
   }
-  if (cached) songUrlCache.delete(cacheKey);
+  const settings = await playbackSettings();
+  const requestedQuality = knownQuality || settings.preferredQuality;
+  const cacheKey = `${id}:${requestedQuality}`;
+  if (!knownQuality) {
+    const hit = cachedFor(requestedQuality);
+    if (hit) return hit;
+  }
   let lastError = null;
   for (const attempt of qualityAttempts(requestedQuality, settings.enableAutoDegradeQuality !== false)) {
+    const remaining = deadline - Date.now();
+    if (remaining < 1000) break;
     try {
       const useUser = hasAccount() && !auth().signedOut;
       const request = {
@@ -2083,7 +2208,7 @@ export async function stream({ id, quality }) {
           enableAutoSwitchApiSource: settings.enableAutoSwitchSource !== false,
         },
         user: useUser,
-        timeout: 14_000,
+        timeout: Math.min(14_000, remaining),
       };
       let data;
       try {
@@ -2094,7 +2219,7 @@ export async function stream({ id, quality }) {
       }
       const rawUrl = String(data?.url ?? "").trim();
       if (!rawUrl) throw fail("unavailable", tr("The server didn't return an audio address."));
-      const type = audioType(rawUrl, attempt.quality);
+      const type = audioType(rawUrl, attempt.quality, data);
       if (!type) throw fail("unavailable", tr("MyGo Music can't play this audio format. Try another quality."));
       const qualityInfo = playbackQuality(type, data?.quality, attempt.quality);
       const url = streamUrl(rawUrl, type, song, data);

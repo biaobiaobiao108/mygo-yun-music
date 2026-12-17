@@ -69,7 +69,7 @@ log("lyrics", lyrics.lrc.length, "chars");
 
 try {
   const stream = await plugin.stream({ id: track.id, quality: "high" });
-  check(stream.url && ["mp3", "flac", "ogg"].includes(stream.type), "stream returned an unsupported format");
+  check(stream.url && ["mp3", "flac", "ogg", "wav", "m4a", "aac"].includes(stream.type), "stream returned an unsupported format");
   const audio = await fetch(stream.url, { headers: stream.headers });
   const bytes = new Uint8Array(await audio.arrayBuffer());
   check(audio.ok && bytes.length > 0, `audio request failed: ${audio.status}`);
